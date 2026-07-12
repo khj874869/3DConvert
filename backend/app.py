@@ -1,6 +1,7 @@
 import os
 import io
-import time
+import logging
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -8,24 +9,30 @@ import numpy as np
 from PIL import Image
 import cv2
 import torch
-from fastapi import FastAPI, File, UploadFile, Form, Request
+from fastapi import FastAPI, File, UploadFile, Form, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
+from upload_safety import safe_image_name
 
 # ---------- MiDaS 로드 ----------
 MODEL_TYPE = "DPT_Hybrid"  # DPT_Large | DPT_Hybrid | MiDaS_small
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
+MAX_IMAGE_PIXELS = int(os.getenv("MAX_IMAGE_PIXELS", "25000000"))
+ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/webp"}
+logger = logging.getLogger(__name__)
 midas = None
 midas_transform = None
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 app = FastAPI(title="3D Visualizer")
+cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if origin.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
 PUBLIC_DIR = Path(__file__).parent / "public"
@@ -174,21 +181,30 @@ def resize_max_side(img: Image.Image, max_side: int = 1024) -> Image.Image:
 @app.post("/api/convert")
 async def convert(request: Request,
                   file: UploadFile = File(...),
-                  scale: float = Form(0.8),
-                  downsample: int = Form(4),
+                  scale: float = Form(0.8, ge=0.05, le=3.0),
+                  downsample: int = Form(4, ge=1, le=32),
                   invert: bool = Form(False)):
     try:
-        # 업로드 저장
-        raw = await file.read()
-        job = f"job-{int(time.time()*1000)}"
+        if file.content_type not in ALLOWED_CONTENT_TYPES:
+            raise HTTPException(status_code=415, detail="Only JPEG, PNG, and WebP images are supported.")
+        raw = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded image is too large.")
+        if not raw:
+            raise HTTPException(status_code=400, detail="Uploaded image is empty.")
+
+        job = f"job-{uuid.uuid4().hex}"
         job_dir = OUTPUTS_DIR / job
         job_dir.mkdir(parents=True, exist_ok=True)
-        up_path = job_dir / file.filename
+        safe_stem = safe_image_name(file.filename)
+        up_path = job_dir / f"{safe_stem}.source"
         with open(up_path, "wb") as f:
             f.write(raw)
 
-        # 이미지 로드/리사이즈
-        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        img = Image.open(io.BytesIO(raw))
+        if img.width * img.height > MAX_IMAGE_PIXELS:
+            raise HTTPException(status_code=413, detail="Image dimensions are too large.")
+        img = img.convert("RGB")
         img = resize_max_side(img, 1024)
         img_rgb = np.array(img)
 
@@ -197,19 +213,19 @@ async def convert(request: Request,
 
         # shaded
         shaded = shaded_image(img_rgb, depth01)
-        shaded_path = job_dir / f"{Path(file.filename).stem}_shaded.png"
+        shaded_path = job_dir / f"{safe_stem}_shaded.png"
         Image.fromarray(shaded).save(shaded_path)
 
         # depth colormap (디버그)
         dvis = (depth01 * 255).astype(np.uint8)
         dvis = cv2.applyColorMap(dvis, cv2.COLORMAP_MAGMA)
-        depth_path = job_dir / f"{Path(file.filename).stem}_depth.png"
+        depth_path = job_dir / f"{safe_stem}_depth.png"
         Image.fromarray(dvis[..., ::-1]).save(depth_path)
 
         # mesh & pointcloud
-        obj_prefix = job_dir / f"{Path(file.filename).stem}"
+        obj_prefix = job_dir / safe_stem
         obj_path, mtl_path, tex_path = write_obj_mesh(obj_prefix, img_rgb, depth01, scale=scale, step=downsample)
-        ply_path = write_ply_pointcloud(job_dir / f"{Path(file.filename).stem}.ply", img_rgb, depth01,
+        ply_path = write_ply_pointcloud(job_dir / f"{safe_stem}.ply", img_rgb, depth01,
                                         scale=scale, step=max(1, downsample // 2))
 
         # URL 구성
@@ -227,10 +243,20 @@ async def convert(request: Request,
             "texture_url": url(tex_path),
             "ply_url": url(ply_path)
         })
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+    except HTTPException:
+        raise
+    except (Image.UnidentifiedImageError, OSError) as exc:
+        raise HTTPException(status_code=400, detail="The upload is not a valid image.") from exc
+    except Exception:
+        logger.exception("Image conversion failed for job=%s", locals().get("job", "unassigned"))
+        return JSONResponse({"error": "Image conversion failed."}, status_code=500)
 
 
 @app.get("/")
 async def root():
     return {"ok": True}
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "model_loaded": midas is not None, "device": str(device)}
