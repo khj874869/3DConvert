@@ -30,6 +30,14 @@ uvicorn app:app --reload --port 8000
 cd frontend
 npm i
 npm run dev -- --port 5173
+
+## 운영 안전 설정
+
+- 업로드는 JPEG, PNG, WebP만 허용하며 기본 최대 크기는 10 MiB입니다.
+- `MAX_UPLOAD_BYTES`와 `MAX_IMAGE_PIXELS`로 업로드 한도를 조정할 수 있습니다.
+- `CORS_ORIGINS`에 쉼표로 구분한 허용 프론트엔드 주소를 설정하세요. 기본값은 `http://localhost:5173`입니다.
+- 생성물은 UUID 기반 작업 디렉터리에 저장되며 업로드 파일명은 경로 및 특수문자를 제거한 뒤 사용됩니다.
+- 상태 확인은 `GET /health`를 사용합니다.
 # 브라우저: http://localhost:5173
 ```
 
